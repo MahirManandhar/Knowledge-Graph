@@ -1,0 +1,8 @@
+numpy
+torch
+gensim
+scikit-learn
+plotly
+networkx
+matplotlib
+pandas
