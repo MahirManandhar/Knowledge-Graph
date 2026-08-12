@@ -3,16 +3,32 @@ evaluator.py
 
 Standard knowledge-graph-embedding evaluation: filtered link prediction.
 
+Works with any KGE model whose scoring API matches
+`model.score(h, r, t) -> torch.Tensor` -- that's TransE, TransR, DistMult,
+and ComplEx (see models/registry.py). The one thing that differs between
+them is score *direction*:
+
+  - TransE / TransR score a *distance*      -> lower is better
+  - DistMult / ComplEx score a *compatibility* value -> higher is better
+
+so `evaluate()` now takes a `higher_is_better` flag telling it which
+convention the given model uses. Get it from
+`models.registry.MODEL_REGISTRY[name].higher_is_better` rather than
+hardcoding it per call site.
+
 For every test triple (h, r, t):
   - "tail prediction": rank the true tail t among ALL entities, scoring each
-    candidate (h, r, candidate) and seeing where t lands when sorted by
-    score (lower distance = better for TransE, so rank 1 = best).
+    candidate (h, r, candidate) and seeing where t lands when candidates are
+    sorted best-first (ascending distance, or descending compatibility).
   - "head prediction": same thing but corrupting h instead of t.
 
 "Filtered" means: while ranking candidates, we skip any candidate that
 would itself form a true triple (h, r, candidate) that isn't the specific
-test triple we're scoring — otherwise the model gets unfairly penalized
-for ranking OTHER true facts above the one we're testing.
+test triple we're scoring -- otherwise the model gets unfairly penalized
+for ranking OTHER true facts above the one we're testing. Filtered-out
+candidates are pushed to the "worst possible" score for the model's
+convention (+inf for distance models, -inf for compatibility models) so
+they can never affect the true entity's rank.
 
 Metrics reported (averaged over head + tail prediction, over all test triples):
   - MRR (Mean Reciprocal Rank): mean of 1/rank. Higher is better, max 1.0.
@@ -20,14 +36,18 @@ Metrics reported (averaged over head + tail prediction, over all test triples):
 """
 
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Any, Dict, List
 
 import numpy as np
 import torch
 
 from graph.graph import KnowledgeGraph
-from models.transe import TransE
 from preprocessing.encoder import EncodedTriple
+
+# Any of TransE / TransR / DistMult / ComplEx. Not a formal Protocol since
+# they don't share a base class -- all that's required is a
+# `.score(h, r, t)` method and the usual nn.Module `.eval()`.
+ScoringModel = Any
 
 
 @dataclass
@@ -53,17 +73,18 @@ class EvalMetrics:
 
 
 def _rank_candidates(
-    model: TransE,
-    fixed_h_or_t: torch.Tensor,   # scalar tensor, the entity held fixed
+    model: ScoringModel,
+    fixed_h_or_t: torch.Tensor,
     r: int,
     true_entity: int,
     kg: KnowledgeGraph,
     corrupt_head: bool,
+    higher_is_better: bool,
 ) -> int:
     """
     Score (h, r, candidate) [or (candidate, r, t)] for every candidate
     entity, filter out other true triples, and return the 1-indexed rank
-    of `true_entity` when sorted by ascending distance (best first).
+    of `true_entity` when sorted best-first according to `higher_is_better`.
     """
     num_entities = kg.num_entities
     candidates = torch.arange(num_entities)
@@ -79,8 +100,9 @@ def _rank_candidates(
     scores = scores.numpy()
 
     # Filtered setting: any candidate (other than the true one) that forms
-    # a real triple gets pushed to +inf so it can't affect the true
-    # entity's rank.
+    # a real triple gets pushed to the worst possible score for this
+    # model's convention, so it can't affect the true entity's rank.
+    fill_value = -np.inf if higher_is_better else np.inf
     fixed_val = int(fixed_h_or_t.item())
     for cand in range(num_entities):
         if cand == true_entity:
@@ -90,20 +112,31 @@ def _rank_candidates(
         else:
             is_real = kg.is_true_triple(fixed_val, r, cand)
         if is_real:
-            scores[cand] = np.inf
+            scores[cand] = fill_value
 
-    order = np.argsort(scores)  # ascending distance = best first
+    # best-first ordering: ascending distance, or descending compatibility
+    order = np.argsort(scores)
+    if higher_is_better:
+        order = order[::-1]
     rank = int(np.where(order == true_entity)[0][0]) + 1
     return rank
 
 
 def evaluate(
-    model: TransE,
+    model: ScoringModel,
     test_triples: List[EncodedTriple],
     kg: KnowledgeGraph,
+    higher_is_better: bool = False,
     verbose: bool = True,
 ) -> EvalMetrics:
-    """Compute filtered MRR / Hits@{1,3,10} over `test_triples`."""
+    """Compute filtered MRR / Hits@{1,3,10} over `test_triples`.
+
+    `higher_is_better` must match the model's score convention -- pass
+    `models.registry.MODEL_REGISTRY[name].higher_is_better` rather than a
+    literal, so this stays correct if a model's convention ever changes.
+    Defaults to False (TransE/TransR's distance convention) for backwards
+    compatibility with existing call sites.
+    """
     model.eval()
     ranks: List[int] = []
 
@@ -111,8 +144,12 @@ def evaluate(
         h_t = torch.tensor(h, dtype=torch.long)
         t_t = torch.tensor(t, dtype=torch.long)
 
-        tail_rank = _rank_candidates(model, h_t, r, t, kg, corrupt_head=False)
-        head_rank = _rank_candidates(model, t_t, r, h, kg, corrupt_head=True)
+        tail_rank = _rank_candidates(
+            model, h_t, r, t, kg, corrupt_head=False, higher_is_better=higher_is_better
+        )
+        head_rank = _rank_candidates(
+            model, t_t, r, h, kg, corrupt_head=True, higher_is_better=higher_is_better
+        )
         ranks.extend([tail_rank, head_rank])
 
         if verbose and (i + 1) % max(1, len(test_triples) // 5) == 0:
@@ -132,7 +169,7 @@ if __name__ == "__main__":
     from preprocessing.loader import load_triples
     from preprocessing.encoder import build_encoding, encode_triples
     from preprocessing.splitter import split_triples
-    from models.transe import TransEConfig, train_transe
+    from models.registry import MODEL_REGISTRY
 
     triples = load_triples("../../data/agriculture_complete_synthetic_kg.csv")
     enc = build_encoding(triples)
@@ -141,9 +178,11 @@ if __name__ == "__main__":
 
     kg = KnowledgeGraph(encoded, enc.num_entities, enc.num_relations)
 
-    config = TransEConfig(embedding_dim=50, epochs=50)
-    model, history = train_transe(train, kg, config, verbose=False)
+    # swap the key here to smoke-test any registered model
+    spec = MODEL_REGISTRY["transe"]
+    config = spec.config_cls(embedding_dim=50, epochs=50)
+    model, history = spec.train_fn(train, kg, config, verbose=False)
 
-    print("Evaluating on test set...")
-    metrics = evaluate(model, test, kg)
+    print(f"Evaluating {spec.display_name} on test set...")
+    metrics = evaluate(model, test, kg, higher_is_better=spec.higher_is_better)
     print(metrics)

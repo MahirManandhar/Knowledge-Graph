@@ -2,31 +2,42 @@
 trainer.py
 
 Top-level orchestration script: runs the full pipeline end to end for
-both models and saves every artifact the visualization/ scripts and
-notebooks need.
+every KGE model registered in models.registry.MODEL_REGISTRY (TransE,
+TransR, DistMult, ComplEx) plus Node2Vec, and saves every artifact the
+visualization/ scripts and notebooks need.
 
 Pipeline:
   1. Load raw triples from CSV, build the entity/relation encoding.
   2. Build the KnowledgeGraph (adjacency + true-triple lookup).
   3. Split into train/val/test (every entity/relation guaranteed in train).
-  4. Train TransE on the train split; evaluate filtered MRR/Hits@k on test.
+  4. For each selected KGE model: train on the train split, evaluate
+     filtered MRR/Hits@k on test using that model's own score convention
+     (models.registry.ModelSpec.higher_is_better), and save its loss
+     history, entity/relation embeddings, and test metrics under
+     `results/<model_name>_*`.
   5. Generate Node2Vec random walks over the full graph and train skip-gram
      embeddings (Node2Vec is unsupervised/structural, so it uses the whole
      graph rather than the train-only split).
-  6. Save entity/relation encoding, both embedding matrices, TransE loss
-     history, and TransE test metrics under `results/`.
 
-Run with:  python -m training.trainer   (from inside src/)
+Run with:  python -m training.trainer   (from inside src/, trains all 4 KGE models)
+
+To train/evaluate only a subset of models, pass `model_names`, e.g.:
+    run(model_names=["transe", "distmult"])
+
+To override hyperparameters per model, pass `model_configs`, e.g.:
+    run(model_configs={"transr": TransRConfig(embedding_dim=50, relation_dim=20)})
+Any model not given an explicit config falls back to its registered
+Config dataclass's defaults (with `seed` set to match `seed=`).
 """
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from graph.graph import KnowledgeGraph
 from graph.random_walk import generate_walks
 from models.node2vec import Node2VecConfig, train_node2vec
-from models.transe import TransE, TransEConfig, train_transe
+from models.registry import MODEL_REGISTRY, MODEL_NAMES
 from preprocessing.encoder import build_encoding, encode_triples
 from preprocessing.loader import load_triples
 from preprocessing.splitter import split_triples
@@ -38,16 +49,29 @@ from utils.seed import set_seed
 def run(
     csv_path: str = "../data/agriculture_complete_synthetic_kg.csv",
     results_dir: str = "../results",
-    transe_config: Optional[TransEConfig] = None,
+    model_names: Optional[List[str]] = None,
+    model_configs: Optional[Dict[str, Any]] = None,
     node2vec_config: Optional[Node2VecConfig] = None,
     num_walks: int = 10,
     walk_length: int = 20,
     walk_p: float = 1.0,
     walk_q: float = 1.0,
     seed: int = 42,
-) -> None:
+) -> Dict[str, Any]:
+    """
+    Returns a dict keyed by model name (plus "node2vec"), each holding the
+    in-memory trained model / loss history / EvalMetrics, in case a caller
+    wants those directly instead of re-loading them from `results_dir`
+    (main.py's visualization step re-loads from disk instead, so that it
+    still works if you only run evaluator/trainer separately).
+    """
     set_seed(seed)
-    transe_config = transe_config or TransEConfig(seed=seed)
+    model_names = model_names or MODEL_NAMES
+    unknown = set(model_names) - set(MODEL_REGISTRY)
+    if unknown:
+        raise ValueError(f"Unknown model name(s): {sorted(unknown)}. Known: {MODEL_NAMES}")
+
+    model_configs = model_configs or {}
     node2vec_config = node2vec_config or Node2VecConfig(seed=seed)
 
     out = ensure_dir(results_dir)
@@ -73,18 +97,27 @@ def run(
     if isolated:
         print(f"  warning: {len(isolated)} isolated node(s), no walks possible for these")
 
-    # --- 3. TransE --------------------------------------------------------
-    print("\nTraining TransE...")
-    transe_model, loss_history = train_transe(train, kg, transe_config)
-    save_json({"loss_history": loss_history, "config": asdict(transe_config)},
-              str(out / "transe_training.json"))
-    save_embeddings(transe_model.get_entity_embeddings(), str(out / "transe_entity_embeddings.npy"))
-    save_embeddings(transe_model.get_relation_embeddings(), str(out / "transe_relation_embeddings.npy"))
+    # --- 3. KGE models (TransE, TransR, DistMult, ComplEx, ...) ----------
+    results: Dict[str, Any] = {}
+    for name in model_names:
+        spec = MODEL_REGISTRY[name]
+        config = model_configs.get(name) or spec.config_cls(seed=seed)
 
-    print("Evaluating TransE on test set...")
-    metrics = evaluate(transe_model, test, kg, verbose=False)
-    print(f"  {metrics}")
-    save_json(metrics.as_dict(), str(out / "transe_test_metrics.json"))
+        print(f"\nTraining {spec.display_name}...")
+        model, loss_history = spec.train_fn(train, kg, config)
+        save_json(
+            {"loss_history": loss_history, "config": asdict(config)},
+            str(out / f"{spec.name}_training.json"),
+        )
+        save_embeddings(model.get_entity_embeddings(), str(out / f"{spec.name}_entity_embeddings.npy"))
+        save_embeddings(model.get_relation_embeddings(), str(out / f"{spec.name}_relation_embeddings.npy"))
+
+        print(f"Evaluating {spec.display_name} on test set...")
+        metrics = evaluate(model, test, kg, higher_is_better=spec.higher_is_better, verbose=False)
+        print(f"  {metrics}")
+        save_json(metrics.as_dict(), str(out / f"{spec.name}_test_metrics.json"))
+
+        results[name] = {"model": model, "history": loss_history, "metrics": metrics}
 
     # --- 4. Node2Vec --------------------------------------------------
     print("\nGenerating random walks for Node2Vec...")
@@ -94,8 +127,10 @@ def run(
     print("Training Node2Vec...")
     n2v_model = train_node2vec(walks, enc.num_entities, node2vec_config)
     save_embeddings(n2v_model.get_all_embeddings(), str(out / "node2vec_embeddings.npy"))
+    results["node2vec"] = {"model": n2v_model}
 
     print(f"\nAll artifacts saved to {out.resolve()}")
+    return results
 
 
 if __name__ == "__main__":

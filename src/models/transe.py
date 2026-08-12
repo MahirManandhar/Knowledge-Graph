@@ -44,12 +44,12 @@ from preprocessing.encoder import EncodedTriple
 
 @dataclass
 class TransEConfig:
-    embedding_dim: int = 50
+    embedding_dim: int = 3
     margin: float = 1.0
     norm: int = 1              # 1 -> L1 distance, 2 -> L2 distance
     learning_rate: float = 0.01
     epochs: int = 100
-    batch_size: int = 256
+    batch_size: int = 10
     seed: int = 42
 
 

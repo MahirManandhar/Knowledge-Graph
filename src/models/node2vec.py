@@ -25,7 +25,7 @@ from gensim.models import Word2Vec
 
 @dataclass
 class Node2VecConfig:
-    embedding_dim: int = 50
+    embedding_dim: int = 3
     window: int = 5            # context window size, in nodes, on either side
     min_count: int = 0         # keep every node, even ones seen only once
     sg: int = 1                # 1 = skip-gram (node2vec default), 0 = CBOW
